@@ -1238,10 +1238,23 @@ func (s *ChatService) injectWorldBookEntries(messages []model.ChatCompletionMess
 		result = append(result[:pos], append([]model.ChatCompletionMessage{inj.msg}, result[pos:]...)...)
 	}
 
-	// 注入可能在开头 system 块后再插入 role=system 的条目(如文字问题修正/文风模板)，
-	// 形成【连续两条 system】。多数 OpenAI 兼容中转只认第一条 system，后续 system 会被
-	// 丢弃 —— 导致这些注入指令实际不生效。这里在注入后再做一次「合并相邻同 role」，把相邻
-	// 的 system 合并成一条(等同 buildMessages 的 Step E，但覆盖注入后的最终列表)。
+	// 注入可能在开头 system 块后再插入 role=system 的条目(如文字问题修正/文风模板/状态栏指令)，
+	// 形成【开头之后的单独 system】或【连续两条 system】。
+	// 多数 OpenAI 兼容中转（如 pioneer 等）只认第一条 system，后续非开头 system 会被直接丢弃！
+	// 导致模型根本看不到状态栏指令（从而产生"I don't have any context about status panel marker"的反问）。
+	// 处理流程：
+	// 1. 将开头第一个 system 块之后的所有 system 消息压成 role=user（等同 Step D）；
+	// 2. 合并相邻的同 role 消息（等同 Step E）。
+	firstNonSystem := 0
+	for firstNonSystem < len(result) && result[firstNonSystem].Role == "system" {
+		firstNonSystem++
+	}
+	for i := firstNonSystem; i < len(result); i++ {
+		if result[i].Role == "system" {
+			result[i].Role = "user"
+		}
+	}
+
 	var merged []model.ChatCompletionMessage
 	for _, msg := range result {
 		if len(merged) > 0 && merged[len(merged)-1].Role == msg.Role {
@@ -1327,7 +1340,15 @@ const formatRetryInstruction = `[Format Retry]
 The previous assistant reply did not follow the required output format. Rewrite the assistant reply only.
 Keep the same intent and story facts, but output only the final in-character prose.
 Use quoted speech for spoken dialogue and unquoted text for narration/action.
-Do not use JSON, Markdown, code fences, role labels, analysis, explanations, or out-of-character notes.`
+Do not output out-of-character explanations, questions, meta-commentary, or disclaimers.`
+
+func buildFormatRetryInstruction(formatErr error) string {
+	errStr := formatErr.Error()
+	if strings.Contains(errStr, "status panel marker") {
+		return fmt.Sprintf("%s\n\nSpecific requirement: Ensure your reply ends with a dedicated status panel paragraph starting with 【状态栏】.", formatRetryInstruction)
+	}
+	return fmt.Sprintf("%s\n\nFormat error to avoid: %s", formatRetryInstruction, errStr)
+}
 
 var (
 	formattedReplyHeadingRe = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s+`)
@@ -1398,7 +1419,7 @@ func appendFormatRetryMessages(messages []model.ChatCompletionMessage, previous 
 	}
 	retryMessages = append(retryMessages, model.ChatCompletionMessage{
 		Role:    "user",
-		Content: fmt.Sprintf("%s\n\nFormat error: %s", formatRetryInstruction, formatErr),
+		Content: buildFormatRetryInstruction(formatErr),
 	})
 	return retryMessages
 }
