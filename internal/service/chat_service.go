@@ -1369,6 +1369,18 @@ func (s *ChatService) callFormattedOpenAIStream(settings *model.AppSettings, pre
 		}
 	}
 
+	// 优雅降级容错：经过 formattedReplyMaxAttempts 次重试后，如果模型依然返回了非空正文（比如轻微格式瑕疵或列表），
+	// 不直接报错中断用户聊天，而是将回复放行并落库，保障核心会话体验不被阻断。
+	if lastResponse != "" {
+		log.Printf("[format-retry] fallback: max attempts reached (%v), gracefully accepting response", lastFormatErr)
+		if callback != nil {
+			if err := callback(lastResponse); err != nil {
+				log.Printf("[chat] client stream delivery failed in fallback: %v", err)
+			}
+		}
+		return lastResponse, nil
+	}
+
 	if lastFormatErr == nil {
 		lastFormatErr = fmt.Errorf("unknown format error")
 	}
@@ -1411,10 +1423,19 @@ func validateAssistantReplyFormat(response string, requireStatusBar bool) error 
 	if looksLikeJSONValue(cleaned) {
 		return fmt.Errorf("looks like JSON")
 	}
-	if formattedReplyHeadingRe.MatchString(cleaned) {
+
+	// 如果包含状态栏，状态栏内部的键值对排版（如“地点：... \n 状态：...”）不应受正文 markdown 检查误伤，
+	// 因此对状态栏前后的正文和状态栏分别进行合理校验。
+	bodyPart := cleaned
+	if strings.Contains(cleaned, statusbar.Marker) {
+		b, _ := statusbar.Split(cleaned)
+		bodyPart = strings.TrimSpace(b)
+	}
+
+	if formattedReplyHeadingRe.MatchString(bodyPart) {
 		return fmt.Errorf("uses Markdown heading")
 	}
-	if formattedReplyListRe.MatchString(cleaned) {
+	if formattedReplyListRe.MatchString(bodyPart) {
 		return fmt.Errorf("uses Markdown list")
 	}
 	if formattedReplyRoleRe.MatchString(cleaned) {
