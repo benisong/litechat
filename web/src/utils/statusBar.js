@@ -27,6 +27,11 @@ export function normalizeChatMessages(messages, latestStreamContent = '') {
   if (!Array.isArray(messages)) return []
 
   const orderedMessages = [...messages].sort((left, right) => {
+    // 正在流式生成的占位消息始终排在最后。它没有 seq，created_at 又是客户端时间，
+    // 与服务端时间戳比较会让"正在回复"动画跑到刚发送的用户消息上方。
+    const leftStreaming = Boolean(left?.isStreaming)
+    const rightStreaming = Boolean(right?.isStreaming)
+    if (leftStreaming !== rightStreaming) return leftStreaming ? 1 : -1
     const leftSeq = Number(left?.seq) || 0
     const rightSeq = Number(right?.seq) || 0
     if (leftSeq > 0 && rightSeq > 0 && leftSeq !== rightSeq) return leftSeq - rightSeq
